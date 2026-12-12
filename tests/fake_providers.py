@@ -66,8 +66,18 @@ class FakeAnthropic(_Server):
     def __init__(self, script, usage=None):
         self.script = list(script)
         self.usage = usage or {"input_tokens": 100, "cache_creation_input_tokens": 50, "cache_read_input_tokens": 850}
+        # Prompt-cache keep-alives (max_tokens 0 or 1) are answered beside the script and collected here.
+        self.keepalives: list[dict] = []
+        self.keepalive_usage = {"input_tokens": 5, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 995}
+        self.refuse_empty = False             # answer max_tokens 0 with HTTP 400, as the API does for some settings
+        self.keepalive_error = None           # (status, payload) for every keep-alive
 
         def respond(handler, k, body):
+            if int(body.get("max_tokens", 1 << 30)) <= 1:
+                self.requests.pop(), self.headers.pop(), self.paths.pop()
+                self.keepalives.append(body)
+                self.answer_keepalive(handler, body)
+                return
             entry = self.script[k] if k < len(self.script) else [text("script exhausted")]
             if callable(entry):
                 entry = entry(body)
@@ -84,6 +94,26 @@ class FakeAnthropic(_Server):
             _sse(handler, self.events(blocks, stop, body.get("model"), details))
 
         super().__init__(respond)
+
+    def answer_keepalive(self, handler, body):
+        bad = {"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: 0 is not allowed"}}
+        if self.keepalive_error:
+            send_json(handler, *self.keepalive_error)
+        elif body["max_tokens"] == 0 and (self.refuse_empty or body.get("stream")):
+            send_json(handler, 400, bad)
+        elif body.get("stream"):
+            usage = {**self.keepalive_usage, "output_tokens": 1}
+            _sse(handler, [
+                ("message_start", {"type": "message_start", "message": {
+                    "id": "msg_k", "type": "message", "role": "assistant", "model": body.get("model"), "content": [],
+                    "stop_reason": None, "stop_sequence": None, "usage": usage}}),
+                ("message_delta", {"type": "message_delta", "usage": {"output_tokens": 1},
+                                   "delta": {"stop_reason": "max_tokens", "stop_sequence": None}}),
+                ("message_stop", {"type": "message_stop"})])
+        else:
+            send_json(handler, 200, {"id": "msg_k", "type": "message", "role": "assistant", "model": body.get("model"),
+                                     "content": [], "stop_reason": "max_tokens", "stop_sequence": None,
+                                     "usage": {**self.keepalive_usage, "output_tokens": 0}})
 
     def events(self, blocks, stop, model, details=None):
         yield "message_start", {"type": "message_start", "message": {

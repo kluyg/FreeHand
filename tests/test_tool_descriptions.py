@@ -40,7 +40,7 @@ def test_descriptions_survive_all_providers_and_progress_toggle_without_extra_re
         assert len(srv.requests) == 2
         a.cfg["progress_updates"] = not enabled
         a.load_prompt()
-        assert a.tools == tool_specs(a.user)
+        assert a.tools == tool_specs(a.user, a.job_command)
         assert a.submit("check again") == ("replied", "Done")
         assert len(srv.requests) == 4
         for request in srv.requests:

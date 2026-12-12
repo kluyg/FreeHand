@@ -30,6 +30,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -57,6 +58,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import calltrace as _trace
+    from . import jobs as _jobs
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -65,6 +67,7 @@ except ImportError:                    # run as a script (container mode): its o
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
+    import jobs as _jobs  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -209,6 +212,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "compaction": dict(_compaction.DEFAULTS),
     "workdir": "/app",
     "bash_timeout_s": 120,
+    "jobs": True,
+    "cache_keepalive_s": 240,
+    "cache_keepalive_max": None,
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
@@ -245,6 +251,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
         "workdir": "cwd of bash and the base for relative paths",
         "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+        "jobs": "offer detached jobs in the bash tool: `fh-job start CMD` returns at once and `fh-job wait` blocks "
+                "until the job has ended, so the model is woken by the job instead of polling for it; false = the "
+                "model detaches commands itself with nohup",
+        "cache_keepalive_s": "anthropic: while a command runs, refresh the prompt cache this many seconds after the "
+                             "last request began, so that a wait longer than the cache's five-minute lifetime does "
+                             "not make the next call write the whole context again; null or 0 = never",
+        "cache_keepalive_max": "most refreshes during one command; null = as many as cost less than writing the "
+                               "context again at the model's prices",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -270,9 +284,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-def tool_specs(user: str = "root") -> list[dict[str, Any]]:
-    """The one tool, bash. Its description names the account commands run as (root in most task containers)."""
-    specs = _tool_specs(user)
+def tool_specs(user: str = "root", job: str | None = None) -> list[dict[str, Any]]:
+    """The one tool, bash. Its description names the account commands run as (root in most task containers) and,
+    where the session has one, the job command (*job*: see jobs.py)."""
+    specs = _tool_specs(user, job)
     params = specs[0]["parameters"]
     params["properties"]["description"] = {
         "type": "string",
@@ -295,7 +310,15 @@ def tool_specs(user: str = "root") -> list[dict[str, Any]]:
     return specs
 
 
-def _tool_specs(user: str) -> list[dict[str, Any]]:
+def _tool_specs(user: str, job: str | None = None) -> list[dict[str, Any]]:
+    # Without the job command a model has to guess how long a detached command takes and sleep that long; with it the
+    # command's own exit ends the wait.
+    detached = (
+        "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+        if not job else
+        f"should keep running, start it with `{job} start CMD`: it prints the job's number and log file and returns "
+        f"at once. `{job} wait` blocks until the job has ended and returns its exit code and the end of its log, so "
+        "wait that way, with a timeout_s as long as the job may take, instead of polling with sleep.")
     return [
     {
         "type": "function",
@@ -303,7 +326,7 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
         "description": (
             f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the "
             "exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that "
-            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+            + detached
         ),
         "parameters": {
             "type": "object",
@@ -751,6 +774,14 @@ class Agent:
         self._compacting = False
         self._summary_request: Any = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
+        self.job_command: str | None = None             # the launcher of jobs.py, once the settings are loaded
+        self._last_wire: dict[str, Any] | None = None   # the last request as sent (Claude): what a keep-alive repeats
+        self._cache_t0: float | None = None             # when the last request that touched the prompt cache began
+        self._keepalives = 0                            # refreshes sent during the command that is running
+        self._keepalive_failures = 0                    # in a row; two end the refreshing until the next model call
+        self._keepalive_retry_at = 0.0
+        self._keepalive_misses = 0                      # refreshes in a row that did not find the cache
+        self._keepalive_off = False                     # the API will not take a keep-alive: none for this session
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
@@ -764,7 +795,7 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user)
+        return tool_specs(self.user, self.job_command)
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -913,6 +944,7 @@ class Agent:
             # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
             cfg["api_key_env"] = None
         self.cfg = cfg
+        self.install_job_command()      # with the settings, so the tools are the same wherever a session is loaded
 
     def load_prompt(self) -> None:
         p = self.h / "prompt.md"
@@ -945,6 +977,7 @@ class Agent:
         self.provider = _providers.get(provider)
         self.load_prompt()                               # the image note names the new format
         self.request_ends = []
+        self._last_wire, self._cache_t0 = None, None     # another model's cache: nothing here keeps it warm
         self.edited_pending = False
         if before:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
@@ -1152,6 +1185,9 @@ class Agent:
                           error=str(getattr(exc, "body", None) or exc))
             raise
         out["_latency_s"] = now() - t1
+        if self._summary_request is None:
+            # The cache's lifetime runs from the start of the request that last read or wrote it, not from its end.
+            self._cache_t0, self._keepalive_failures, self._keepalive_misses = t1, 0, 0
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
@@ -1356,6 +1392,23 @@ class Agent:
         if self._req is not None:
             self.trace.response(self._req, ok, **fields)
 
+    def pricing(self) -> dict[str, Any] | None:
+        priced = str(self.cfg.get("model"))
+        return self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
+
+    def price(self, inp: int, cached: int, written: int, out: int, reported: Any = None) -> tuple[float, bool]:
+        """What a request cost and whether that is known: by the model's prices, else as the service reported it."""
+        pr = self.pricing()
+        if pr:
+            rate = pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
+            plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
+            return (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
+                    + written * float(rate.get("cache_write", rate.get("input", 0)))
+                    + out * float(rate.get("output", 0))), True
+        if isinstance(reported, (int, float)):
+            return float(reported), True
+        return 0.0, False
+
     def account(self, resp: dict[str, Any]) -> None:
         u = resp.get("usage") or {}
         inp = int(u.get("input_tokens") or 0)
@@ -1364,21 +1417,9 @@ class Agent:
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
-        pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
         m = self.meta
-        reported_cost = u.get("cost_usd")
-        if pr:
-            rate = pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
-            plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
-            cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
-                    + written * float(rate.get("cache_write", rate.get("input", 0))) + out * float(rate.get("output", 0)))
-            has_cost = True
-        elif isinstance(reported_cost, (int, float)):
-            cost = float(reported_cost)
-            has_cost = True
-        else:
-            cost = 0.0
-            has_cost = False
+        cost, has_cost = self.price(inp, cached, written, out, u.get("cost_usd"))
+        if not has_cost:
             m["cost_known"] = False
         m["model_calls"] += 1
         m["input_tokens"] += inp
@@ -1522,6 +1563,8 @@ class Agent:
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
         t1 = now()
+        env["FREEHAND_BASH_DEADLINE"] = f"{t1 + timeout:.0f}"    # `fh-job wait` reports just before it would be killed
+        self._keepalives = 0
         shell = shutil.which("bash") or shutil.which("sh") or "bash"
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
@@ -1539,7 +1582,7 @@ class Agent:
                     pass
             killed = False
             try:
-                rc = p.wait(timeout=timeout)
+                rc = self._wait_command(p, t1 + timeout)
             except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
                 try:
                     os.killpg(p.pid, signal.SIGKILL)
@@ -1580,6 +1623,124 @@ class Agent:
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+
+    def _wait_command(self, p: subprocess.Popen, deadline: float) -> int:
+        """Wait for a running command until *deadline* (then subprocess.TimeoutExpired, as Popen.wait raises it). A
+        command that outlasts the prompt cache would make the next call pay to write the whole context again, so
+        the cache is refreshed while it runs (see keepalive)."""
+        while True:
+            left = deadline - now()
+            due = self._keepalive_due()
+            if due is None or due >= left:
+                return p.wait(timeout=max(left, 0))
+            try:
+                return p.wait(timeout=due)
+            except subprocess.TimeoutExpired:
+                if self._cancel.is_set():                # cancel() has killed the command: it is about to return
+                    return p.wait(timeout=max(deadline - now(), 0))
+                self.keepalive()
+
+    def _keepalive_limit(self) -> int:
+        """Refreshes one command may get. Each costs a read of the context and saves one write of it, so past
+        write price / read price of them, letting the cache go is cheaper."""
+        configured = self.cfg.get("cache_keepalive_max")
+        if configured is not None:
+            return max(0, int(configured))
+        pr = self.pricing() or {}
+        read = float(pr.get("cached_input") or 0)
+        write = float(pr.get("cache_write", pr.get("input", 0)) or 0)
+        return min(200, max(0, int(write / read) - 1)) if read > 0 and write > 0 else 12
+
+    def _keepalive_due(self) -> float | None:
+        """Seconds until the prompt cache should be refreshed while a command runs; None when it is left alone."""
+        interval = self.cfg.get("cache_keepalive_s")
+        if (not interval or self._keepalive_off or self._cache_t0 is None or self._keepalive_failures >= 2
+                or not hasattr(self.provider, "keepalive") or self._keepalives >= self._keepalive_limit()):
+            return None
+        at = self._keepalive_retry_at if self._keepalive_failures else self._cache_t0 + float(interval)
+        return max(at - now(), 0.0)
+
+    def keepalive(self) -> None:
+        """Ask the provider to read the prompt cache again, which restarts its lifetime. Never raises: a refresh that
+        fails costs at most what running without it would have."""
+        t1 = now()
+        self._keepalives += 1
+        try:
+            token, _kind = self.credentials()
+            u = self.provider.keepalive(self, token)
+        except Exception as exc:  # noqa: BLE001
+            self._keepalive_failures += 1
+            self._keepalive_retry_at = now() + 15.0
+            status = getattr(exc, "status_code", None)
+            if status in (400, 404, 422):            # the API will not take this request: asking again changes nothing
+                self._keepalive_off = True
+            self.journal("cache_keepalive", ok=False, error=f"{exc.__class__.__name__}: {exc}"[:500], status=status)
+            self.log(f"prompt cache keep-alive failed ({exc.__class__.__name__})"
+                     + ("; turned off for this session" if self._keepalive_off else ""))
+            return
+        if u is None:                                # nothing sent yet, or no credential to send it with
+            self._keepalive_off = True
+            return
+        self._cache_t0, self._keepalive_failures = t1, 0
+        inp, out = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
+        cached = int(((u.get("input_tokens_details") or {}).get("cached_tokens")) or 0)
+        written = int(((u.get("input_tokens_details") or {}).get("cache_write_tokens")) or 0)
+        cost, has_cost = self.price(inp, cached, written, out)
+        m = self.meta
+        m["input_tokens"] += inp
+        m["cached_tokens"] += cached
+        m["cache_write_tokens"] = m.get("cache_write_tokens", 0) + written
+        m["output_tokens"] += out
+        m["cost_usd"] = round(m["cost_usd"] + cost, 6)
+        m["cache_keepalives"] = m.get("cache_keepalives", 0) + 1
+        m["cache_keepalive_cost_usd"] = round(m.get("cache_keepalive_cost_usd", 0.0) + cost, 6)
+        hit = cached * 2 >= inp
+        self._keepalive_misses = 0 if hit else self._keepalive_misses + 1
+        if self._keepalive_misses >= 2:
+            # One miss is a cache that had already gone; two in a row mean the refresh does not match what was
+            # cached, and each further one would pay to write the context again.
+            self._keepalive_off = True
+        self.journal("cache_keepalive", ok=True, hit=hit, input_tokens=inp, cached_tokens=cached,
+                     cache_write_tokens=written, output_tokens=out, cost_usd=round(cost, 6) if has_cost else None,
+                     latency_s=round(now() - t1, 1))
+
+    # ---- jobs ----------------------------------------------------------------------------------------------------- #
+    def install_job_command(self) -> None:
+        """Put the job command (jobs.py) where the model's shell finds it: a launcher in the session directory, named
+        by its full path in the tool description, because a login shell's profile may reset PATH."""
+        self.job_command = None
+        script = RUNTIME_DIR / "jobs.py"
+        if not self.cfg.get("jobs", True) or fcntl is None or not script.is_file():
+            return
+        launcher = self.h / "bin" / "fh-job"
+        python = shlex.quote(sys.executable or "python3")
+        text = (f"#!/bin/sh\nFREEHAND_SESSION={shlex.quote(str(self.h))} exec {python} "
+                f"{shlex.quote(str(script))} \"$@\"\n")
+        try:
+            launcher.parent.mkdir(parents=True, exist_ok=True)
+            if not launcher.is_file() or launcher.read_text(encoding="utf-8") != text:
+                launcher.write_text(text, encoding="utf-8")
+            launcher.chmod(0o755)
+        except OSError as exc:
+            self.log(f"jobs are not offered: {launcher} could not be written ({exc})")
+            return
+        self.job_command = shlex.quote(str(launcher))
+
+    def announce_jobs(self) -> None:
+        """Tell the model about jobs that ended while it was doing something else. One it waited for has already
+        shown it the result."""
+        if not self.job_command:
+            return
+        root = self.h / "jobs"
+        try:
+            finished = _jobs.unseen_finished(root)
+        except Exception:  # noqa: BLE001  (a damaged job file must not stop the turn)
+            return
+        for state in finished:
+            self.notes.append("[harness] " + _jobs.summary(state))
+            _jobs.mark_seen(root, str(state["id"]))
+            self.journal("job_end", id=state["id"], status=state.get("status"), exit_code=state.get("exit_code"),
+                         duration_s=round(_jobs.duration(state), 1))
 
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
@@ -1719,6 +1880,7 @@ class Agent:
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
             self._check_cancel()
             self.load_transcript_if_edited()
+            self.announce_jobs()
             self.flush_notes()
             for text, images in self.take_pending():
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
@@ -1868,6 +2030,7 @@ class Agent:
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.observe("tool_end", name=name, args=args, result=result)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
+            self.announce_jobs()
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
                 self.append_note(self.status_line())
