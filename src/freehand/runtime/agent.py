@@ -777,6 +777,7 @@ class Agent:
         self.job_command: str | None = None             # the launcher of jobs.py, once the settings are loaded
         self._last_wire: dict[str, Any] | None = None   # the last request as sent (Claude): what a keep-alive repeats
         self._cache_t0: float | None = None             # when the last request that touched the prompt cache began
+        self._last_cache_tokens = 0                     # what that request read from or wrote to the cache
         self._keepalives = 0                            # refreshes sent during the command that is running
         self._keepalive_failures = 0                    # in a row; two end the refreshing until the next model call
         self._keepalive_retry_at = 0.0
@@ -977,7 +978,7 @@ class Agent:
         self.provider = _providers.get(provider)
         self.load_prompt()                               # the image note names the new format
         self.request_ends = []
-        self._last_wire, self._cache_t0 = None, None     # another model's cache: nothing here keeps it warm
+        self._last_wire, self._cache_t0, self._last_cache_tokens = None, None, 0    # another model's cache
         self.edited_pending = False
         if before:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
@@ -1657,6 +1658,8 @@ class Agent:
         if (not interval or self._keepalive_off or self._cache_t0 is None or self._keepalive_failures >= 2
                 or not hasattr(self.provider, "keepalive") or self._keepalives >= self._keepalive_limit()):
             return None
+        if not self._last_cache_tokens:              # a prompt under the cacheable minimum: nothing to keep warm,
+            return None                              # and a refresh that finds nothing must not count as a miss
         at = self._keepalive_retry_at if self._keepalive_failures else self._cache_t0 + float(interval)
         return max(at - now(), 0.0)
 

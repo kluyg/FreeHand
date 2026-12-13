@@ -1596,6 +1596,7 @@ class Anthropic:
         agent._last_wire = copy.deepcopy(wire)
         u = data.get("usage") or {}
         read, written = int(u.get("cache_read_input_tokens") or 0), int(u.get("cache_creation_input_tokens") or 0)
+        agent._last_cache_tokens = read + written      # 0: a prompt too short to cache, nothing to keep warm
         stop = data.get("stop_reason")
         details = {"reason": stop, **({"stop_details": data["stop_details"]} if data.get("stop_details") else {})}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,

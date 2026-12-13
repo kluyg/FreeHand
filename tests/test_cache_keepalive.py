@@ -64,6 +64,25 @@ def test_no_keepalive_for_a_short_command_or_when_turned_off(tmp_path, monkeypat
     assert srv.keepalives == []
 
 
+def test_a_prompt_too_short_to_be_cached_is_not_refreshed_and_not_counted_as_a_miss(tmp_path, monkeypatch):
+    srv = FakeAnthropic([[tool_use("bash", 1, command="sleep 0.8")], [tool_use("bash", 2, command="sleep 0.8")],
+                         [text("done")]],
+                        usage={"input_tokens": 900, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0})
+
+    def grown(_body):                         # the second request is long enough: from here on there is a cache
+        srv.usage = {"input_tokens": 100, "cache_creation_input_tokens": 4000, "cache_read_input_tokens": 0}
+        return [tool_use("bash", 2, command="sleep 0.8")]
+    srv.script[1] = grown
+    try:
+        h = claude(tmp_path, srv.url, monkeypatch)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    sent = journal(h, "cache_keepalive")
+    assert len(srv.keepalives) == len(sent) >= 1 and all(e["hit"] for e in sent)
+    assert all(len(ping["messages"]) == len(srv.requests[1]["messages"]) for ping in srv.keepalives)   # none earlier
+
+
 def test_a_provider_without_explicit_cache_lifetimes_is_left_alone(tmp_path):
     srv = FakeResponses([[call("bash", 1, command="sleep 0.8")], [say("done")]])
     try:
@@ -131,6 +150,8 @@ def test_the_lifetime_runs_from_the_start_of_the_last_request_and_the_limit_from
     a.start()
     assert a._keepalive_due() is None                            # nothing has been cached yet
     a._cache_t0 = mod.now() - 100
+    assert a._keepalive_due() is None                            # the last request cached nothing
+    a._last_cache_tokens = 5000
     assert 139 < a._keepalive_due() <= 140
     a._cache_t0 = mod.now() - 500
     assert a._keepalive_due() == 0                               # overdue: at once
