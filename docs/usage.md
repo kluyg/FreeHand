@@ -351,6 +351,20 @@ is off when the working directory is your home directory.
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
 
+## Long commands and the prompt cache
+
+Claude's prompt cache lives five minutes from the start of the request that last used it. A command that runs longer
+(a slow test suite, a `sleep` the model chose) would make the next model call write the whole conversation to the
+cache again, at 50 times the price of reading it on Fable 5.2. So while a command runs, Freehand reads the cache again
+every `cache_keepalive_s` seconds (240): the last request once more, unchanged but for asking for no reply
+(`max_tokens: 0`, or one streamed token where the API refuses that). Nothing the model sees changes. Each refresh costs
+one cache read of the context, is counted in the session's cost, and is logged as `cache_keepalive` in
+`log/journal.jsonl`; the totals are `cache_keepalives` and `cache_keepalive_cost_usd` in `.state/meta.json`.
+Refreshing stops after two that miss the cache, after an error the API will not get over, and once another refresh
+would cost more than letting the cache go. Set `cache_keepalive_s` to `0` to turn it off.
+
+Other providers manage cache lifetimes themselves and get no keep-alive.
+
 ## Prices
 
 The cost shown to you and to the model comes from a built-in table of list prices

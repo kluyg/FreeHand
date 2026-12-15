@@ -35,6 +35,8 @@ replaced by defaults and never written over.
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
 | `mid_turn_steering` | `auto`, `true`, `false` | `auto` | send a message typed while the model works into its running response (Responses WebSocket mode); `auto`: the GPT-6 family at `api.openai.com`, in interactive sessions (see [usage](usage.md#steering-a-running-response)) |
 | `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
+| `cache_keepalive_s` | seconds, `0` or `null` | `240` | `anthropic` only: while a command runs, read the prompt cache again this long after the last request began, so it does not expire; `0` or `null`: never |
+| `cache_keepalive_max` | a count or `null` | `null` | most such refreshes during one command; `null`: as many as cost less than writing the context again |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
