@@ -351,6 +351,30 @@ is off when the working directory is your home directory.
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
 
+## Jobs that wake the model
+
+A command that takes longer than the model wants to sit through used to be started with `nohup` and then polled:
+`sleep 300; tail log`, a guess at how long it takes, and one model call per guess. With `jobs` on (the default) the
+bash tool's description names a job command instead, at its full path in the session directory:
+
+```bash
+fh-job start 'go test ./... -run Cluster'   # prints "job 1 started; log: ..." and returns at once
+fh-job wait                                 # blocks until every running job has ended
+fh-job wait 1 --tail 50                     # one job, with more of its log
+fh-job list                                 # every job of the session and its state
+fh-job stop 1                               # SIGTERM to the job's process group, SIGKILL five seconds later
+```
+
+`wait` is ended by the job, not by a timer: a supervisor holds a lock for as long as the job runs, `wait` asks for the
+same lock, and the kernel wakes it when the job exits. It prints the exit code, the duration and the end of the log,
+and fails when the job failed. If the bash tool's `timeout_s` is about to run out first, `wait` says what is still
+running and exits 124 rather than being killed without a word; the job itself is never affected by the timeout of the
+command that started it or waits for it.
+
+A job that ends while the model is doing something else is announced once, in a harness note on the next turn
+(`[harness] job 1: exit 0 after 412s; log: ...`). One the model waited for is not announced again. Job files are in
+`jobs/` in the session directory; `jobs.py` in the runtime is the whole implementation.
+
 ## Prices
 
 The cost shown to you and to the model comes from a built-in table of list prices

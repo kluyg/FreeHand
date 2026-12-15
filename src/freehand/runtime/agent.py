@@ -30,6 +30,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -57,6 +58,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import calltrace as _trace
+    from . import jobs as _jobs
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -65,6 +67,7 @@ except ImportError:                    # run as a script (container mode): its o
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
+    import jobs as _jobs  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -209,6 +212,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "compaction": dict(_compaction.DEFAULTS),
     "workdir": "/app",
     "bash_timeout_s": 120,
+    "jobs": True,
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
@@ -245,6 +249,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
         "workdir": "cwd of bash and the base for relative paths",
         "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+        "jobs": "offer detached jobs in the bash tool: `fh-job start CMD` returns at once and `fh-job wait` blocks "
+                "until the job has ended, so the model is woken by the job instead of polling for it; false = the "
+                "model detaches commands itself with nohup",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -270,9 +277,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-def tool_specs(user: str = "root") -> list[dict[str, Any]]:
-    """The one tool, bash. Its description names the account commands run as (root in most task containers)."""
-    specs = _tool_specs(user)
+def tool_specs(user: str = "root", job: str | None = None) -> list[dict[str, Any]]:
+    """The one tool, bash. Its description names the account commands run as (root in most task containers) and,
+    where the session has one, the job command (*job*: see jobs.py)."""
+    specs = _tool_specs(user, job)
     params = specs[0]["parameters"]
     params["properties"]["description"] = {
         "type": "string",
@@ -295,7 +303,15 @@ def tool_specs(user: str = "root") -> list[dict[str, Any]]:
     return specs
 
 
-def _tool_specs(user: str) -> list[dict[str, Any]]:
+def _tool_specs(user: str, job: str | None = None) -> list[dict[str, Any]]:
+    # Without the job command a model has to guess how long a detached command takes and sleep that long; with it the
+    # command's own exit ends the wait.
+    detached = (
+        "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+        if not job else
+        f"should keep running, start it with `{job} start CMD`: it prints the job's number and log file and returns "
+        f"at once. `{job} wait` blocks until the job has ended and returns its exit code and the end of its log, so "
+        "wait that way, with a timeout_s as long as the job may take, instead of polling with sleep.")
     return [
     {
         "type": "function",
@@ -303,7 +319,7 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
         "description": (
             f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the "
             "exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that "
-            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+            + detached
         ),
         "parameters": {
             "type": "object",
@@ -751,6 +767,7 @@ class Agent:
         self._compacting = False
         self._summary_request: Any = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
+        self.job_command: str | None = None             # the launcher of jobs.py, once the settings are loaded
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
@@ -764,7 +781,7 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user)
+        return tool_specs(self.user, self.job_command)
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -913,6 +930,7 @@ class Agent:
             # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
             cfg["api_key_env"] = None
         self.cfg = cfg
+        self.install_job_command()      # with the settings, so the tools are the same wherever a session is loaded
 
     def load_prompt(self) -> None:
         p = self.h / "prompt.md"
@@ -1522,6 +1540,7 @@ class Agent:
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
         t1 = now()
+        env["FREEHAND_BASH_DEADLINE"] = f"{t1 + timeout:.0f}"    # `fh-job wait` reports just before it would be killed
         shell = shutil.which("bash") or shutil.which("sh") or "bash"
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
@@ -1580,6 +1599,44 @@ class Agent:
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+
+    # ---- jobs ----------------------------------------------------------------------------------------------------- #
+    def install_job_command(self) -> None:
+        """Put the job command (jobs.py) where the model's shell finds it: a launcher in the session directory, named
+        by its full path in the tool description, because a login shell's profile may reset PATH."""
+        self.job_command = None
+        script = RUNTIME_DIR / "jobs.py"
+        if not self.cfg.get("jobs", True) or fcntl is None or not script.is_file():
+            return
+        launcher = self.h / "bin" / "fh-job"
+        python = shlex.quote(sys.executable or "python3")
+        text = (f"#!/bin/sh\nFREEHAND_SESSION={shlex.quote(str(self.h))} exec {python} "
+                f"{shlex.quote(str(script))} \"$@\"\n")
+        try:
+            launcher.parent.mkdir(parents=True, exist_ok=True)
+            if not launcher.is_file() or launcher.read_text(encoding="utf-8") != text:
+                launcher.write_text(text, encoding="utf-8")
+            launcher.chmod(0o755)
+        except OSError as exc:
+            self.log(f"jobs are not offered: {launcher} could not be written ({exc})")
+            return
+        self.job_command = shlex.quote(str(launcher))
+
+    def announce_jobs(self) -> None:
+        """Tell the model about jobs that ended while it was doing something else. One it waited for has already
+        shown it the result."""
+        if not self.job_command:
+            return
+        root = self.h / "jobs"
+        try:
+            finished = _jobs.unseen_finished(root)
+        except Exception:  # noqa: BLE001  (a damaged job file must not stop the turn)
+            return
+        for state in finished:
+            self.notes.append("[harness] " + _jobs.summary(state))
+            _jobs.mark_seen(root, str(state["id"]))
+            self.journal("job_end", id=state["id"], status=state.get("status"), exit_code=state.get("exit_code"),
+                         duration_s=round(_jobs.duration(state), 1))
 
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
@@ -1719,6 +1776,7 @@ class Agent:
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
             self._check_cancel()
             self.load_transcript_if_edited()
+            self.announce_jobs()
             self.flush_notes()
             for text, images in self.take_pending():
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
@@ -1868,6 +1926,7 @@ class Agent:
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.observe("tool_end", name=name, args=args, result=result)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
+            self.announce_jobs()
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
                 self.append_note(self.status_line())
